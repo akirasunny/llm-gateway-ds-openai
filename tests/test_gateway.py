@@ -1,12 +1,16 @@
 import asyncio
 import json
+from functools import partial
 from unittest.mock import AsyncMock
+import httpx
 import pytest
+from openai import APIStatusError, AsyncOpenAI
 from fastapi.testclient import TestClient
 from gateway.api import create_app
 from gateway.core import Gateway, GatewayError, Model
+from gateway.core.errors import normalize
 from gateway.models import LLMRequest, Usage
-from gateway.providers import Event, Result
+from gateway.providers import ChatCompletionsProvider, Event, ResponsesProvider, Result
 
 
 class Fake:
@@ -345,3 +349,39 @@ def test_invalid_reference_in_unused_definition(reference):
     schema = {'type': 'object', '$defs': {'unused': reference}}
     with pytest.raises(ValueError, match='local JSON Schema reference'):
         req(response_format={'type': 'json_schema', 'json_schema': {'schema': schema}})
+
+
+@pytest.mark.parametrize('provider_class', [ChatCompletionsProvider, ResponsesProvider])
+@pytest.mark.parametrize('upstream_status', [400, 422])
+def test_upstream_format_rejection(monkeypatch, provider_class, upstream_status):
+    calls = []
+
+    def reject(request):
+        calls.append(request)
+        return httpx.Response(upstream_status, json={'error': {'message': 'private provider detail'}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+    monkeypatch.setattr('gateway.providers.AsyncOpenAI', partial(AsyncOpenAI, http_client=client))
+    gateway, _, backup = setup(provider_class('test', 'https://example.test'))
+    body = req(response_format={'type': 'json_object'}).model_dump()
+    with TestClient(create_app(gateway)) as api:
+        response = api.post('/v1/llm', json=body)
+
+    assert response.status_code == upstream_status
+    assert len(calls) == 1 and backup.calls == 0
+    result = response.json()
+    assert result['error'] == {'code': 'upstream_error', 'message': 'Provider rejected the request'}
+    trace = gateway.traces[-1]
+    assert trace['request_id'] == result['request_id']
+    attempt, = trace['attempts']
+    assert attempt['status'] == trace['status'] == 'failed'
+    assert attempt['error_code'] == trace['error_code'] == result['error']['code']
+    assert 'private provider detail' not in json.dumps(trace)
+
+
+@pytest.mark.parametrize('status, retryable', [(401, False), (403, False), (408, True), (429, True), (503, True)])
+def test_other_upstream_statuses(status, retryable):
+    response = httpx.Response(status, request=httpx.Request('POST', 'https://example.test'))
+    error = normalize(APIStatusError('provider detail', response=response, body=None))
+    assert error.status == 502
+    assert error.retryable is retryable
