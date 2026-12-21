@@ -10,8 +10,9 @@ from gateway.providers import Event, Result
 
 
 class Fake:
-    def __init__(self, failures=0, text='{"answer":42}', chunks=None):
+    def __init__(self, failures=0, text='{"answer":42}', chunks=None, finish_reason='stop'):
         self.failures, self.text, self.chunks = failures, text, chunks
+        self.finish_reason = finish_reason
         self.calls = 0
         self.messages = None
         self.closed = False
@@ -24,7 +25,7 @@ class Fake:
         self.messages = messages
         if self.calls <= self.failures:
             raise ConnectionError('secret upstream text')
-        return Result(self.text, Usage(input_tokens=12, output_tokens=4, cached_input_tokens=3))
+        return Result(self.text, Usage(input_tokens=12, output_tokens=4, cached_input_tokens=3), self.finish_reason)
 
     async def stream(self, model, messages, timeout):
         self.calls += 1
@@ -96,6 +97,45 @@ async def test_json_success():
     g,_,_=setup()
     result=await g.complete(req(response_format={'type':'json_object'}))
     assert result.parsed == {'answer':42}
+
+
+@pytest.mark.parametrize('response_format', [
+    {'type': 'json_object'},
+    {'type': 'json_schema', 'json_schema': {'schema': {
+        'type': 'object', 'properties': {'answer': {'type': 'integer'}}, 'required': ['answer'],
+    }}},
+])
+@pytest.mark.parametrize('finish_reason', ['stop', 'length', 'content_filter', None])
+def test_structured_finish_reason(response_format, finish_reason):
+    gateway, primary, backup = setup(Fake(finish_reason=finish_reason))
+    body = req(response_format=response_format).model_dump(by_alias=True)
+    with TestClient(create_app(gateway)) as client:
+        response = client.post('/v1/llm', json=body)
+
+    result = response.json()
+    trace = gateway.traces[-1]
+    assert primary.calls == 1 and backup.calls == 0
+    assert result['request_id'] == trace['request_id']
+    attempt, = trace['attempts']
+    assert attempt['usage'] == trace['usage']
+    assert attempt['usage']['input_tokens'] == 12
+    assert attempt['usage']['output_tokens'] == 4
+    if finish_reason == 'stop':
+        assert response.status_code == 200
+        assert result['parsed'] == {'answer': 42}
+        assert trace['status'] == attempt['status'] == 'success'
+    else:
+        assert response.status_code == 502
+        assert result['error']['code'] == attempt['error_code'] == 'invalid_structured_output'
+        assert trace['status'] == attempt['status'] == 'failed'
+        if finish_reason == 'length':
+            assert 'truncated' in result['error']['message']
+
+
+async def test_plain_chat_length_returns_content():
+    gateway, _, _ = setup(Fake(text='partial answer', finish_reason='length'))
+    result = await gateway.complete(req())
+    assert result.content == 'partial answer'
 
 
 async def test_deadline():
