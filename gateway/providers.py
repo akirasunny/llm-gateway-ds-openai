@@ -16,6 +16,7 @@ class Event:
 class Result:
     content: str
     usage: Usage = field(default_factory=Usage)
+    finish_reason: str | None = "stop"
 
 
 class Provider(Protocol):
@@ -59,7 +60,8 @@ class ChatCompletionsProvider:
             data = [{"role": "system", "content": instruction}, *data]
             kwargs["response_format"] = {"type": "json_object"}
         response = await self.client.chat.completions.create(model=model, messages=data, timeout=timeout, **kwargs)
-        return Result(response.choices[0].message.content or "", chat_usage(response.usage))
+        choice = response.choices[0]
+        return Result(choice.message.content or "", chat_usage(response.usage), choice.finish_reason)
 
     async def stream(self, model, messages, timeout):
         response = await self.client.chat.completions.create(

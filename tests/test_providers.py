@@ -1,20 +1,23 @@
 import json
 import httpx
+import pytest
 from openai import AsyncOpenAI
 from gateway.models import Message, ResponseFormat
 from gateway.providers import ChatCompletionsProvider, ResponsesProvider
 
 
-async def test_chat_wire_format():
+@pytest.mark.parametrize('finish_reason', ['stop', 'length'])
+async def test_chat_wire_format(finish_reason):
     captured=[]
     def handler(request):
         captured.append(json.loads(request.content))
-        return httpx.Response(200,json={'id':'c','object':'chat.completion','created':0,'model':'deepseek-v4-flash','choices':[{'index':0,'message':{'role':'assistant','content':'{"ok":true}'},'finish_reason':'stop'}],'usage':{'prompt_tokens':10,'completion_tokens':2,'total_tokens':12,'prompt_cache_hit_tokens':4}})
+        return httpx.Response(200,json={'id':'c','object':'chat.completion','created':0,'model':'deepseek-v4-flash','choices':[{'index':0,'message':{'role':'assistant','content':'{"ok":true}'},'finish_reason':finish_reason}],'usage':{'prompt_tokens':10,'completion_tokens':2,'total_tokens':12,'prompt_cache_hit_tokens':4}})
     p=ChatCompletionsProvider('test','https://example.test')
     await p.client.close()
     p.client=AsyncOpenAI(api_key='test',base_url='https://example.test',max_retries=0,http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     result=await p.complete('deepseek-v4-flash',[Message(role='user',content='hello')],ResponseFormat(type='json_object'),30)
     assert captured[0]['response_format']=={'type':'json_object'}
+    assert result.finish_reason == finish_reason
     assert result.usage.cached_input_tokens==4
     await p.close()
 

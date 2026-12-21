@@ -66,6 +66,11 @@ class Gateway:
                         result = await asyncio.wait_for(config.provider.complete(config.upstream, messages, request.response_format, request.timeout_seconds), request.timeout_seconds)
                         ctx.usage = result.usage
                         attempt["usage"] = result.usage.model_dump()
+                        if request.response_format and result.finish_reason != "stop":
+                            message = "Provider did not finish the structured response normally"
+                            if result.finish_reason == "length":
+                                message = "Provider truncated the structured response at the length limit"
+                            raise GatewayError("invalid_structured_output", message)
                         parsed = parse_response(result.content, request.response_format)
                     ctx.actual_model = name
                     attempt["status"] = "success"

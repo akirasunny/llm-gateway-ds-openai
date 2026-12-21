@@ -1,6 +1,7 @@
 import json
 
 from jsonschema import Draft202012Validator, ValidationError
+from referencing import Registry
 
 from ..core.errors import GatewayError
 
@@ -13,7 +14,7 @@ def parse_response(content, response_format):
         if not isinstance(parsed, dict):
             raise ValueError
         if response_format.json_schema:
-            Draft202012Validator(response_format.json_schema.schema_).validate(parsed)
+            Draft202012Validator(response_format.json_schema.schema_, registry=Registry()).validate(parsed)
         return parsed
     except (ValueError, ValidationError):
         raise GatewayError(

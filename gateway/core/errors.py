@@ -22,5 +22,6 @@ def normalize(exc):
         except (ValueError, TypeError):
             pass
         code = "upstream_rate_limited" if exc.status_code == 429 else "upstream_error"
-        return GatewayError(code, "Provider rejected the request", retryable=retryable, retry_after=delay)
+        status = exc.status_code if exc.status_code in {400, 422} else 502
+        return GatewayError(code, "Provider rejected the request", status=status, retryable=retryable, retry_after=delay)
     return GatewayError("upstream_error", "Provider returned an invalid response")

@@ -1,17 +1,22 @@
 import asyncio
 import json
+from functools import partial
 from unittest.mock import AsyncMock
+import httpx
 import pytest
+from openai import APIStatusError, AsyncOpenAI
 from fastapi.testclient import TestClient
 from gateway.api import create_app
 from gateway.core import Gateway, GatewayError, Model
+from gateway.core.errors import normalize
 from gateway.models import LLMRequest, Usage
-from gateway.providers import Event, Result
+from gateway.providers import ChatCompletionsProvider, Event, ResponsesProvider, Result
 
 
 class Fake:
-    def __init__(self, failures=0, text='{"answer":42}', chunks=None):
+    def __init__(self, failures=0, text='{"answer":42}', chunks=None, finish_reason='stop'):
         self.failures, self.text, self.chunks = failures, text, chunks
+        self.finish_reason = finish_reason
         self.calls = 0
         self.messages = None
         self.closed = False
@@ -24,7 +29,7 @@ class Fake:
         self.messages = messages
         if self.calls <= self.failures:
             raise ConnectionError('secret upstream text')
-        return Result(self.text, Usage(input_tokens=12, output_tokens=4, cached_input_tokens=3))
+        return Result(self.text, Usage(input_tokens=12, output_tokens=4, cached_input_tokens=3), self.finish_reason)
 
     async def stream(self, model, messages, timeout):
         self.calls += 1
@@ -73,13 +78,43 @@ async def test_eight_attempts_exhausted():
     assert 'secret upstream' not in json.dumps(list(g.traces))
 
 
-async def test_exponential_backoff(monkeypatch):
+@pytest.mark.parametrize(('endpoint', 'expected'), [
+    (min, [0.1875, 0.375, 0.75]),
+    (max, [0.25, 0.5, 1.0]),
+])
+async def test_exponential_backoff(monkeypatch, endpoint, expected):
     sleep = AsyncMock()
     monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
-    monkeypatch.setattr('gateway.core.retry.random.uniform', lambda a,b: 1)
-    g,_,_ = setup(Fake(failures=3), backoff=.25)
-    await g.complete(req())
-    assert [call.args[0] for call in sleep.call_args_list] == [.25,.5,1]
+    monkeypatch.setattr('gateway.core.retry.random.uniform', endpoint)
+    gateway, _, _ = setup(Fake(failures=3), backoff=0.25)
+    await gateway.complete(req())
+    assert [call.args[0] for call in sleep.await_args_list] == expected
+
+
+async def test_third_attempt_succeeds(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
+    monkeypatch.setattr('gateway.core.retry.random.uniform', max)
+    gateway, primary, backup = setup(Fake(failures=2), backoff=0.25)
+    result = await gateway.complete(req())
+    assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5]
+    assert primary.calls == result.attempts == 3
+    assert result.model == 'primary'
+    assert backup.calls == 0
+
+
+async def test_upstream_retry_after_precedes_backoff(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
+    gateway, primary, _ = setup(backoff=0.25)
+    response = httpx.Response(429, headers={'Retry-After': '2'},
+                              request=httpx.Request('POST', 'https://example.test'))
+    primary.complete = AsyncMock(side_effect=[
+        APIStatusError('Rate limited', response=response, body=None), Result('ok'),
+    ])
+    result = await gateway.complete(req())
+    assert result.attempts == 2
+    sleep.assert_awaited_once_with(2.0)
 
 
 @pytest.mark.parametrize('text', ['no json', '[]', '{"answer":"wrong"}'])
@@ -96,6 +131,45 @@ async def test_json_success():
     g,_,_=setup()
     result=await g.complete(req(response_format={'type':'json_object'}))
     assert result.parsed == {'answer':42}
+
+
+@pytest.mark.parametrize('response_format', [
+    {'type': 'json_object'},
+    {'type': 'json_schema', 'json_schema': {'schema': {
+        'type': 'object', 'properties': {'answer': {'type': 'integer'}}, 'required': ['answer'],
+    }}},
+])
+@pytest.mark.parametrize('finish_reason', ['stop', 'length', 'content_filter', None])
+def test_structured_finish_reason(response_format, finish_reason):
+    gateway, primary, backup = setup(Fake(finish_reason=finish_reason))
+    body = req(response_format=response_format).model_dump(by_alias=True)
+    with TestClient(create_app(gateway)) as client:
+        response = client.post('/v1/llm', json=body)
+
+    result = response.json()
+    trace = gateway.traces[-1]
+    assert primary.calls == 1 and backup.calls == 0
+    assert result['request_id'] == trace['request_id']
+    attempt, = trace['attempts']
+    assert attempt['usage'] == trace['usage']
+    assert attempt['usage']['input_tokens'] == 12
+    assert attempt['usage']['output_tokens'] == 4
+    if finish_reason == 'stop':
+        assert response.status_code == 200
+        assert result['parsed'] == {'answer': 42}
+        assert trace['status'] == attempt['status'] == 'success'
+    else:
+        assert response.status_code == 502
+        assert result['error']['code'] == attempt['error_code'] == 'invalid_structured_output'
+        assert trace['status'] == attempt['status'] == 'failed'
+        if finish_reason == 'length':
+            assert 'truncated' in result['error']['message']
+
+
+async def test_plain_chat_length_returns_content():
+    gateway, _, _ = setup(Fake(text='partial answer', finish_reason='length'))
+    result = await gateway.complete(req())
+    assert result.content == 'partial answer'
 
 
 async def test_deadline():
@@ -248,3 +322,96 @@ async def test_local_limit_counts_retries():
 def test_external_schema_references_rejected():
     with pytest.raises(ValueError, match='local JSON Schema'):
         req(response_format={'type':'json_schema','json_schema':{'schema':{'type':'object','properties':{'secret':{'$ref':'https://example.test/private'}}}}})
+
+
+@pytest.mark.parametrize('has_definition', [True, False])
+def test_local_schema_reference_before_dispatch(has_definition):
+    gateway, primary, backup = setup()
+    schema = {'type': 'object', 'properties': {'answer': {'$ref': '#/$defs/answer'}}}
+    if has_definition:
+        schema['$defs'] = {'answer': {'type': 'integer'}}
+    body = req().model_dump()
+    body['response_format'] = {'type': 'json_schema', 'json_schema': {'schema': schema}}
+
+    with TestClient(create_app(gateway)) as client:
+        response = client.post('/v1/llm', json=body)
+
+    result = response.json()
+    trace = gateway.traces[-1]
+    assert trace['request_id'] == result['request_id']
+    assert backup.calls == 0
+    if has_definition:
+        assert response.status_code == 200
+        assert result['parsed'] == {'answer': 42}
+        assert primary.calls == 1
+    else:
+        assert response.status_code == 422
+        assert result['error']['code'] == trace['error_code'] == 'invalid_request'
+        assert trace['status'] == 'failed'
+        assert trace['attempts'] == []
+        assert primary.calls == 0
+
+
+def test_local_schema_reference_scopes_and_recursion():
+    schema = {
+        'type': 'object',
+        '$defs': {
+            'tree/node~': {
+                '$id': 'tree',
+                '$dynamicAnchor': 'node',
+                '$defs': {'leaf': {'type': 'integer', '$anchor': 'leaf'}},
+                'properties': {'child': {'$dynamicRef': '#node'}, 'value': {'$ref': '#leaf'}},
+            },
+        },
+        'properties': {'root': {'$ref': '#/$defs/tree~1node~0'}},
+        'examples': [{'$ref': 'literal example data'}],
+    }
+    req(response_format={'type': 'json_schema', 'json_schema': {'schema': schema}})
+
+
+@pytest.mark.parametrize('reference', [
+    {'$ref': '#/$defs/missing'},
+    {'$dynamicRef': '#missing'},
+    {'$ref': '#/type'},
+    {'$ref': '#/type/0'},
+])
+def test_invalid_reference_in_unused_definition(reference):
+    schema = {'type': 'object', '$defs': {'unused': reference}}
+    with pytest.raises(ValueError, match='local JSON Schema reference'):
+        req(response_format={'type': 'json_schema', 'json_schema': {'schema': schema}})
+
+
+@pytest.mark.parametrize('provider_class', [ChatCompletionsProvider, ResponsesProvider])
+@pytest.mark.parametrize('upstream_status', [400, 422])
+def test_upstream_format_rejection(monkeypatch, provider_class, upstream_status):
+    calls = []
+
+    def reject(request):
+        calls.append(request)
+        return httpx.Response(upstream_status, json={'error': {'message': 'private provider detail'}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+    monkeypatch.setattr('gateway.providers.AsyncOpenAI', partial(AsyncOpenAI, http_client=client))
+    gateway, _, backup = setup(provider_class('test', 'https://example.test'))
+    body = req(response_format={'type': 'json_object'}).model_dump()
+    with TestClient(create_app(gateway)) as api:
+        response = api.post('/v1/llm', json=body)
+
+    assert response.status_code == upstream_status
+    assert len(calls) == 1 and backup.calls == 0
+    result = response.json()
+    assert result['error'] == {'code': 'upstream_error', 'message': 'Provider rejected the request'}
+    trace = gateway.traces[-1]
+    assert trace['request_id'] == result['request_id']
+    attempt, = trace['attempts']
+    assert attempt['status'] == trace['status'] == 'failed'
+    assert attempt['error_code'] == trace['error_code'] == result['error']['code']
+    assert 'private provider detail' not in json.dumps(trace)
+
+
+@pytest.mark.parametrize('status, retryable', [(401, False), (403, False), (408, True), (429, True), (503, True)])
+def test_other_upstream_statuses(status, retryable):
+    response = httpx.Response(status, request=httpx.Request('POST', 'https://example.test'))
+    error = normalize(APIStatusError('provider detail', response=response, body=None))
+    assert error.status == 502
+    assert error.retryable is retryable
