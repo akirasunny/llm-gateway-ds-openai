@@ -78,13 +78,43 @@ async def test_eight_attempts_exhausted():
     assert 'secret upstream' not in json.dumps(list(g.traces))
 
 
-async def test_exponential_backoff(monkeypatch):
+@pytest.mark.parametrize(('endpoint', 'expected'), [
+    (min, [0.1875, 0.375, 0.75]),
+    (max, [0.25, 0.5, 1.0]),
+])
+async def test_exponential_backoff(monkeypatch, endpoint, expected):
     sleep = AsyncMock()
     monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
-    monkeypatch.setattr('gateway.core.retry.random.uniform', lambda a,b: 1)
-    g,_,_ = setup(Fake(failures=3), backoff=.25)
-    await g.complete(req())
-    assert [call.args[0] for call in sleep.call_args_list] == [.25,.5,1]
+    monkeypatch.setattr('gateway.core.retry.random.uniform', endpoint)
+    gateway, _, _ = setup(Fake(failures=3), backoff=0.25)
+    await gateway.complete(req())
+    assert [call.args[0] for call in sleep.await_args_list] == expected
+
+
+async def test_third_attempt_succeeds(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
+    monkeypatch.setattr('gateway.core.retry.random.uniform', max)
+    gateway, primary, backup = setup(Fake(failures=2), backoff=0.25)
+    result = await gateway.complete(req())
+    assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5]
+    assert primary.calls == result.attempts == 3
+    assert result.model == 'primary'
+    assert backup.calls == 0
+
+
+async def test_upstream_retry_after_precedes_backoff(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr('gateway.services.gateway.asyncio.sleep', sleep)
+    gateway, primary, _ = setup(backoff=0.25)
+    response = httpx.Response(429, headers={'Retry-After': '2'},
+                              request=httpx.Request('POST', 'https://example.test'))
+    primary.complete = AsyncMock(side_effect=[
+        APIStatusError('Rate limited', response=response, body=None), Result('ok'),
+    ])
+    result = await gateway.complete(req())
+    assert result.attempts == 2
+    sleep.assert_awaited_once_with(2.0)
 
 
 @pytest.mark.parametrize('text', ['no json', '[]', '{"answer":"wrong"}'])

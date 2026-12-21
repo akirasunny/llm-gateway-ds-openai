@@ -36,4 +36,4 @@ The [MVP feedback](MVP-feedback.md) identifies four observable failures at diffe
 
 ## Iteration exit criteria
 
-Run `.venv/bin/python scripts/validate_gateway.py --skip-live` after the four phases to exercise the complete offline suite, including the new regression pairs. The TA’s 28 passing tests are the submission baseline. The iteration passes when those behaviors and the new status, attempt-count, trace, and timing assertions all pass. Deterministic provider mocks supply the failure conditions, so verification does not depend on a live provider truncating a particular response or rejecting a particular schema.
+Run `.venv/bin/python scripts/validate_gateway.py --skip-live` after the four phases to exercise the complete offline suite, including the new regression pairs. The MVP’s 28 passing tests are the submission baseline. The iteration passes when those behaviors and the new status, attempt-count, trace, and timing assertions all pass. Deterministic provider mocks supply the failure conditions, so verification does not depend on a live provider truncating a particular response or rejecting a particular schema.

@@ -180,7 +180,7 @@ See [.env.example](.env.example). Defaults:
 | Attempt timeout | 30 seconds (`timeout_seconds`, max 120) |
 | Overall deadline | 120 seconds (`deadline_seconds`, max 600) |
 | Retry budget | Initial attempt + 3 retries per model |
-| Backoff | 0.25, 0.5, 1 second, each with up to 25% additive jitter |
+| Backoff | Each delay is sampled uniformly from 75% to 100% of its ceiling (0.25, 0.5, then 1 second per model). |
 | Trace retention | Most recent 1,000 requests |
 
 The registry uses actual configured model identifiers as the public `model` values. A direct backup request does not fall back to the primary. SDK automatic retries are disabled. Connection failures, timeouts, HTTP 408/429, and upstream 5xx errors are retryable. Numeric upstream `Retry-After` values are respected, subject to the overall deadline. Other upstream errors, missing credentials, invalid JSON, and schema validation failures are terminal.
