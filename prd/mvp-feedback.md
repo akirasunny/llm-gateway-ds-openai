@@ -1,6 +1,6 @@
-# TA feedback on the first AI engineering assignment
+# MVP feedback on the MVP phase
 
-English translation of the TA’s assessment of the submitted gateway.
+The assessment of the MVP phase of the gateway.
 
 ## Strengths
 

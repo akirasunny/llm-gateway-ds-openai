@@ -248,3 +248,60 @@ async def test_local_limit_counts_retries():
 def test_external_schema_references_rejected():
     with pytest.raises(ValueError, match='local JSON Schema'):
         req(response_format={'type':'json_schema','json_schema':{'schema':{'type':'object','properties':{'secret':{'$ref':'https://example.test/private'}}}}})
+
+
+@pytest.mark.parametrize('has_definition', [True, False])
+def test_local_schema_reference_before_dispatch(has_definition):
+    gateway, primary, backup = setup()
+    schema = {'type': 'object', 'properties': {'answer': {'$ref': '#/$defs/answer'}}}
+    if has_definition:
+        schema['$defs'] = {'answer': {'type': 'integer'}}
+    body = req().model_dump()
+    body['response_format'] = {'type': 'json_schema', 'json_schema': {'schema': schema}}
+
+    with TestClient(create_app(gateway)) as client:
+        response = client.post('/v1/llm', json=body)
+
+    result = response.json()
+    trace = gateway.traces[-1]
+    assert trace['request_id'] == result['request_id']
+    assert backup.calls == 0
+    if has_definition:
+        assert response.status_code == 200
+        assert result['parsed'] == {'answer': 42}
+        assert primary.calls == 1
+    else:
+        assert response.status_code == 422
+        assert result['error']['code'] == trace['error_code'] == 'invalid_request'
+        assert trace['status'] == 'failed'
+        assert trace['attempts'] == []
+        assert primary.calls == 0
+
+
+def test_local_schema_reference_scopes_and_recursion():
+    schema = {
+        'type': 'object',
+        '$defs': {
+            'tree/node~': {
+                '$id': 'tree',
+                '$dynamicAnchor': 'node',
+                '$defs': {'leaf': {'type': 'integer', '$anchor': 'leaf'}},
+                'properties': {'child': {'$dynamicRef': '#node'}, 'value': {'$ref': '#leaf'}},
+            },
+        },
+        'properties': {'root': {'$ref': '#/$defs/tree~1node~0'}},
+        'examples': [{'$ref': 'literal example data'}],
+    }
+    req(response_format={'type': 'json_schema', 'json_schema': {'schema': schema}})
+
+
+@pytest.mark.parametrize('reference', [
+    {'$ref': '#/$defs/missing'},
+    {'$dynamicRef': '#missing'},
+    {'$ref': '#/type'},
+    {'$ref': '#/type/0'},
+])
+def test_invalid_reference_in_unused_definition(reference):
+    schema = {'type': 'object', '$defs': {'unused': reference}}
+    with pytest.raises(ValueError, match='local JSON Schema reference'):
+        req(response_format={'type': 'json_schema', 'json_schema': {'schema': schema}})

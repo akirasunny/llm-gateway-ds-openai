@@ -219,6 +219,14 @@ The command exits nonzero if tests fail or any configured provider lacks credent
 
 ## Tests and verification
 
+After installing the test dependencies, run Ruff from the repository root to lint the gateway, scripts, and tests.
+
+```bash
+.venv/bin/ruff check .
+```
+
+Run the offline tests with pytest.
+
 ```bash
 .venv/bin/pytest -q -W error::RuntimeWarning
 ```

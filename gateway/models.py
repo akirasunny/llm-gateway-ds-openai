@@ -1,6 +1,9 @@
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from jsonschema import Draft202012Validator, SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
 
 class StrictModel(BaseModel):
@@ -18,6 +21,38 @@ class PromptSelection(StrictModel):
     variables: dict[str, str] = Field(default_factory=dict)
 
 
+def validate_local_references(schema):
+    root = DRAFT202012.create_resource(schema)
+    registry = Registry().with_resource("", root).crawl()
+    pending = [(root, registry.resolver().in_subresource(root))]
+    schema_locations = set()
+    targets = set()
+    while pending:
+        resource, resolver = pending.pop()
+        contents = resource.contents
+        schema_locations.add(id(contents))
+        if isinstance(contents, bool):
+            continue
+        for keyword in ("$ref", "$dynamicRef"):
+            if keyword not in contents:
+                continue
+            reference = contents[keyword]
+            if not reference.startswith("#"):
+                raise ValueError("Only local JSON Schema references are supported")
+            try:
+                target = resolver.lookup(reference).contents
+            except (Unresolvable, TypeError, ValueError, AttributeError):
+                # Traversing a scalar with a JSON Pointer can also raise a type error.
+                raise ValueError("Invalid local JSON Schema reference") from None
+            targets.add(id(target))
+        for child in resource.subresources():
+            pending.append((child, resolver.in_subresource(child)))
+
+    # A pointer can resolve to annotation data or a keyword value instead of a schema.
+    if not targets.issubset(schema_locations):
+        raise ValueError("Invalid local JSON Schema reference target")
+
+
 class SchemaSpec(StrictModel):
     name: str = "gateway_response"
     schema_: dict[str, Any] = Field(alias="schema")
@@ -29,16 +64,7 @@ class SchemaSpec(StrictModel):
             Draft202012Validator.check_schema(self.schema_)
         except SchemaError:
             raise ValueError("Invalid JSON Schema") from None
-        def check_references(value):
-            if isinstance(value, dict):
-                for key, item in value.items():
-                    if key in {"$ref", "$dynamicRef"} and isinstance(item, str) and not item.startswith("#"):
-                        raise ValueError("Only local JSON Schema references are supported")
-                    check_references(item)
-            elif isinstance(value, list):
-                for item in value:
-                    check_references(item)
-        check_references(self.schema_)
+        validate_local_references(self.schema_)
         if self.schema_.get("type") != "object":
             raise ValueError("Root JSON Schema must have type object")
         return self
